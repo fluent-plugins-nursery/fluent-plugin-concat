@@ -61,6 +61,8 @@ module Fluent::Plugin
       @timeout_map_mutex.synchronize do
         @timeout_map = Hash.new {|h, k| h[k] = Fluent::Engine.now }
       end
+      @shutdown_flush_thread = nil
+      @streams_opened_by_shutdown_flush = {}
     end
 
     def required_params
@@ -259,6 +261,9 @@ module Fluent::Plugin
       # one step. Otherwise the timer can flush a stream between the two and
       # purge or read the buffer while this thread changes it.
       @timeout_map_mutex.synchronize do
+        if @shutdown_flush_thread.equal?(Thread.current) && !@buffer.key?(stream_identity)
+          @streams_opened_by_shutdown_flush[stream_identity] = true
+        end
         @timeout_map[stream_identity] = Fluent::Engine.now
         new_es = case @mode
                  when :line
@@ -286,6 +291,7 @@ module Fluent::Plugin
       @timeout_map.delete(stream_identity)
       @buffer.delete(stream_identity)
       @buffer_size.delete(stream_identity)
+      @streams_opened_by_shutdown_flush.delete(stream_identity)
     end
 
     def process_line(stream_identity, tag, time, record)
@@ -503,20 +509,32 @@ module Fluent::Plugin
       # are taken from snapshots of the keys, until no new stream shows up.
       # The record is emitted outside the mutex, because an emit to a
       # timeout_label that leads back to this filter calls process again.
+      #
+      # A stream that this thread opens during the flush, when a flushed
+      # record comes back through timeout_label with a new identity, is not
+      # visited by the loop. Otherwise such a config would open a new stream
+      # in every round and the flush would never end. After the loop, the
+      # lines of these streams go to the error stream.
       flushed = {}
+      @timeout_map_mutex.synchronize do
+        @shutdown_flush_thread = Thread.current
+        @streams_opened_by_shutdown_flush.clear
+      end
       loop do
-        stream_identities = @timeout_map_mutex.synchronize { @buffer.keys }.reject {|stream_identity| flushed.key?(stream_identity) }
+        stream_identities = @timeout_map_mutex.synchronize do
+          @buffer.keys.reject do |stream_identity|
+            flushed.key?(stream_identity) || @streams_opened_by_shutdown_flush.key?(stream_identity)
+          end
+        end
         break if stream_identities.empty?
 
         stream_identities.each do |stream_identity|
-          flushed[stream_identity] = true
           tag, time, record = @timeout_map_mutex.synchronize do
-            elements = @buffer.fetch(stream_identity, nil)
-            next if elements.nil? || elements.empty?
+            # This thread can have opened the stream again after the snapshot.
+            next if @streams_opened_by_shutdown_flush.key?(stream_identity)
 
-            lines = forced_buffered_lines(elements)
-            first_tag, first_time, first_record = elements.first
-            [first_tag, first_time, first_record.merge(@key => lines.join(@separator))]
+            flushed[stream_identity] = true
+            remaining_record(stream_identity)
           end
           next unless record
 
@@ -525,7 +543,32 @@ module Fluent::Plugin
           log.info(message)
         end
       end
-      @timeout_map_mutex.synchronize { @buffer.clear }
+      # Each stream is read again at its turn, because another thread can
+      # add lines to it or complete it while the previous error is emitted.
+      opened_by_flush = @timeout_map_mutex.synchronize do
+        @shutdown_flush_thread = nil
+        @streams_opened_by_shutdown_flush.keys
+      end
+      opened_by_flush.each do |stream_identity|
+        tag, time, record = @timeout_map_mutex.synchronize { remaining_record(stream_identity) }
+        next unless record
+
+        message = "Flush remaining buffer of a stream opened by the shutdown flush: #{stream_identity_label(stream_identity)}"
+        router.emit_error_event(tag, time, record, TimeoutError.new(message))
+        log.warn(message)
+      end
+      @timeout_map_mutex.synchronize do
+        @buffer.clear
+        @streams_opened_by_shutdown_flush.clear
+      end
+    end
+
+    def remaining_record(stream_identity)
+      elements = @buffer.fetch(stream_identity, nil)
+      return if elements.nil? || elements.empty?
+
+      first_tag, first_time, first_record = elements.first
+      [first_tag, first_time, first_record.merge(@key => forced_buffered_lines(elements).join(@separator))]
     end
 
     # The tag and the identity can have incompatible encodings, for example a
