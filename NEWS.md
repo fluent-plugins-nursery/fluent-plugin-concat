@@ -1,5 +1,26 @@
 # ChangeLog
 
+## v2.7.0
+
+### Fixes
+
+* Fix timeout flush truncating tags that contain a colon (#157)
+* Fix shutdown flush joining partial metadata parts out of order (#160)
+* Fix streams mixing when the tag or identity contains a colon (#161)
+* Fix timeout flush stopping when a `partial_ordinal` cannot be converted (#164)
+* Fix events lost when the timeout flush races with incoming events (#165)
+* Fix records without the CRI logtag being joined into the next record (#169)
+* Fix partial metadata streams mixing when the identity and partial ID join to the same string (#172)
+* Fix stream state growing without limit when `flush_interval` is 0 (#173)
+* Keep the timestamp of a standalone line after a multiline with `use_first_timestamp` (#174)
+* Fix NoMethodError when a record is bigger than `buffer_limit_size` (#176)
+* Keep the time of the overflowing record with `buffer_overflow_method new` and `use_first_timestamp` (#177)
+
+### Incompatibilities
+
+* `use_partial_cri_logtag true` now requires `partial_cri_logtag_key`. Without it, `configure` raises `Fluent::ConfigError`. Such a config could not concatenate records before. (#171)
+* Records flushed by timeout or at shutdown no longer have the partial fields, as with a normal flush. For example, the CRI `logtag` and `stream` keys are removed. `keep_partial_key` and `keep_partial_metadata` keep the fields as before, except the CRI `stream` key, which is always removed. (#175)
+
 ## v2.6.2
 
 ### Fixes
