@@ -1,5 +1,22 @@
 require "helper"
 require "fluent/test/driver/filter"
+require "fluent/plugin/output"
+
+class FilterConcatTestCaptureOutput < Fluent::Plugin::Output
+  Fluent::Plugin.register_output("concat_test_capture", self)
+
+  attr_reader :messages
+
+  def initialize
+    super
+    @messages = []
+  end
+
+  def process(_tag, es)
+    es.each {|_time, record| @messages << record["message"] }
+  end
+end
+
 class FilterConcatTest < Test::Unit::TestCase
   def setup
     Fluent::Test.setup
@@ -1571,6 +1588,24 @@ class FilterConcatTest < Test::Unit::TestCase
       assert_equal({}, state[:timeout_map])
     end
 
+    test "purges state for streams which completed normally with flush_interval 0" do
+      config = <<-CONFIG
+        key message
+        use_partial_metadata true
+        flush_interval 0
+      CONFIG
+      messages = partial_messages("partial1") + partial_messages("partial2") + [partial_messages("partial3").first]
+      d, state = run_and_snapshot_state(config, messages, advance: 2)
+      expected = [
+        { "container_id" => "1", "message" => "start\nend" },
+        { "container_id" => "1", "message" => "start\nend" },
+      ]
+      assert_equal(expected, d.filtered_records)
+      assert_equal([["test", "partial3"]], state[:buffer].keys)
+      assert_equal([["test", "partial3"]], state[:timeout_map].keys)
+      assert_equal([], state[:buffer_size].keys - [["test", "partial3"]])
+    end
+
     test "keeps state for in-flight streams within flush_interval" do
       config = <<-CONFIG
         key message
@@ -1621,6 +1656,286 @@ class FilterConcatTest < Test::Unit::TestCase
       assert_equal({}, state[:buffer])
       assert_equal({}, state[:buffer_size])
       assert_equal({}, state[:timeout_map])
+    end
+  end
+
+  sub_test_case "shutdown flush while another plugin emits" do
+    # Runs the filter with the real root agent and labels. Stream A has one
+    # line buffered and was seen before stream B. The shutdown flush of A
+    # waits while another thread emits the lines of B into the same label,
+    # like another plugin of the label emitting while it shuts down.
+    def run_shutdown_flush(conf, seed, during_flush)
+      Fluent::Engine.configure(Fluent::Config.parse(conf, "(test)", ".", true))
+      agent = Fluent::Engine.root_agent
+      agent.start
+      label = agent.find_label("@X")
+      router = label.event_router
+      errors = []
+      router.define_singleton_method(:emit_error_event) do |_tag, _time, record, e|
+        errors << [record["message"], e.class]
+      end
+      emit_lines = lambda do |records|
+        records.each {|record| router.emit("app.log", Fluent::Engine.now, record) }
+      end
+      emitter = nil
+      filter = label.filters.first
+      filter.singleton_class.prepend(Module.new do
+        define_method(:handle_timeout_error) do |*args|
+          if args[2]["cid"] == "A"
+            emitter = Thread.new { emit_lines.call(during_flush) }
+            # Bounded, so a flush that blocks the emitter does not hang here.
+            emitter.join(5)
+          end
+          super(*args)
+        end
+      end)
+      emit_lines.call(seed)
+      output = label.outputs.first
+      output.messages.clear
+      agent.shutdown
+      emitter&.join
+      [output.messages, errors]
+    end
+
+    def stream_config
+      <<~CONFIG
+        <label @X>
+          <filter app.**>
+            @type concat
+            key message
+            n_lines 2
+            stream_identity_key cid
+            flush_interval 0
+          </filter>
+          <match app.**>
+            @type concat_test_capture
+          </match>
+        </label>
+      CONFIG
+    end
+
+    def lines(stream, *messages)
+      messages.map {|message| { "cid" => stream, "message" => message } }
+    end
+
+    timeout_error = Fluent::Plugin::ConcatFilter::TimeoutError
+    data("completed stream gets a new record",
+         [%w[b1 b2], %w[b3 b4], ["b3\nb4"], [["a1", timeout_error]]])
+    data("completed stream gets a new buffered line",
+         [%w[b1 b2], %w[b3], [], [["a1", timeout_error], ["b3", timeout_error]]])
+    data("buffered stream is completed",
+         [%w[b1], %w[b2], ["b1\nb2"], [["a1", timeout_error]]])
+    test "keeps the records emitted during the flush" do |(seed, during_flush, expected_output, expected_errors)|
+      output, errors = run_shutdown_flush(stream_config, lines("A", "a1") + lines("B", *seed), lines("B", *during_flush))
+      assert_equal(expected_output, output)
+      assert_equal(expected_errors, errors)
+    end
+
+    test "timeout_label pointing back to the label of the filter" do
+      config = <<~CONFIG
+        <label @X>
+          <filter app.**>
+            @type concat
+            key message
+            n_lines 2
+            flush_interval 0
+            timeout_label @X
+          </filter>
+          <match app.**>
+            @type concat_test_capture
+          </match>
+        </label>
+      CONFIG
+      output, errors = run_shutdown_flush(config, [{ "message" => "a1" }], [])
+      assert_equal(["a1\na1"], output)
+      assert_equal([], errors)
+    end
+
+    # Like run_shutdown_flush, but another thread can emit lines at more
+    # points. The keys of hooks are [:before, cid] and [:after, cid] for the
+    # shutdown flush of the stream cid, and [:error, cid] for an error event
+    # of that stream. Returns the messages of every capture output.
+    def run_shutdown_flush_with_hooks(conf, seed, hooks)
+      Fluent::Engine.configure(Fluent::Config.parse(conf, "(test)", ".", true))
+      agent = Fluent::Engine.root_agent
+      agent.start
+      label = agent.find_label("@X")
+      router = label.event_router
+      emit_from_another_thread = lambda do |records|
+        return unless records
+        emitter = Thread.new do
+          records.each {|record| router.emit("app.log", Fluent::Engine.now, record) }
+        end
+        assert_not_nil(emitter.join(5), "the emitter thread did not finish")
+      end
+      errors = []
+      router.define_singleton_method(:emit_error_event) do |_tag, _time, record, e|
+        errors << [record["message"], e.class]
+        emit_from_another_thread.call(hooks[[:error, record["cid"]]])
+      end
+      label.filters.first.singleton_class.prepend(Module.new do
+        define_method(:handle_timeout_error) do |*args|
+          emit_from_another_thread.call(hooks[[:before, args[2]["cid"]]])
+          super(*args)
+          emit_from_another_thread.call(hooks[[:after, args[2]["cid"]]])
+        end
+      end)
+      seed.each {|record| router.emit("app.log", Fluent::Engine.now, record) }
+      outputs = agent.labels.values.flat_map(&:outputs).grep(FilterConcatTestCaptureOutput)
+      outputs.each {|output| output.messages.clear }
+      agent.shutdown
+      [outputs.flat_map(&:messages), errors]
+    end
+
+    test "a stream completed before the shutdown gets a line while the previous stream is flushed" do
+      config = <<~CONFIG
+        <label @X>
+          <filter app.**>
+            @type concat
+            key message
+            n_lines 2
+            stream_identity_key cid
+            flush_interval 0
+            timeout_label @OUT
+          </filter>
+          <match app.**>
+            @type concat_test_capture
+          </match>
+        </label>
+        <label @OUT>
+          <match **>
+            @type concat_test_capture
+          </match>
+        </label>
+      CONFIG
+      seed = lines("A", "a1") + lines("B", "b1", "b2") + lines("C", "c1", "c2")
+      hooks = { [:before, "A"] => lines("B", "b3"), [:before, "B"] => lines("C", "c3") }
+      output, errors = run_shutdown_flush_with_hooks(config, seed, hooks)
+      assert_equal(["a1", "b3", "c3"], output)
+      assert_equal([], errors)
+    end
+
+    # A timeout record goes to @T, which maps the identity A to B and Z to C
+    # and sends it back to @X. So the shutdown flush itself opens B and C.
+    def feedback_config(n_lines)
+      <<~CONFIG
+        <label @X>
+          <filter app.**>
+            @type concat
+            key message
+            n_lines #{n_lines}
+            stream_identity_key cid
+            flush_interval 0
+            timeout_label @T
+          </filter>
+          <match app.**>
+            @type concat_test_capture
+          </match>
+        </label>
+        <label @T>
+          <filter **>
+            @type record_transformer
+            enable_ruby true
+            <record>
+              cid ${({"A" => "B", "Z" => "C"}).fetch(record["cid"], record["cid"])}
+            </record>
+          </filter>
+          <match **>
+            @type relabel
+            @label @X
+          </match>
+        </label>
+      CONFIG
+    end
+
+    test "a stream opened by the flush and completed by another thread is opened again by that thread" do
+      hooks = { [:after, "A"] => lines("B", "b2", "b4") }
+      output, errors = run_shutdown_flush_with_hooks(feedback_config(2), lines("A", "a1"), hooks)
+      # b4 follows timeout_label, comes back to the buffered b4 and completes it.
+      assert_equal(["a1\nb2", "b4\nb4"], output)
+      assert_equal([], errors)
+    end
+
+    test "the flush opens a stream again after it was taken in the snapshot" do
+      hooks = { [:before, "A"] => lines("B", "b2") }
+      output, errors = run_shutdown_flush_with_hooks(feedback_config(2), lines("A", "a1") + lines("B", "b1"), hooks)
+      assert_equal(["b1\nb2"], output)
+      assert_equal([["a1", timeout_error_class]], errors)
+    end
+
+    data("another thread completes the stream", [2, ["z1\nc3"], [["a1", Fluent::Plugin::ConcatFilter::TimeoutError]]])
+    data("another thread adds a line", [3, [], [["a1", Fluent::Plugin::ConcatFilter::TimeoutError], ["z1\nc3", Fluent::Plugin::ConcatFilter::TimeoutError]]])
+    test "streams opened by the flush are read again at their turn" do |(n_lines, expected_output, expected_errors)|
+      hooks = { [:error, "B"] => lines("C", "c3") }
+      output, errors = run_shutdown_flush_with_hooks(feedback_config(n_lines), lines("A", "a1") + lines("Z", "z1"), hooks)
+      assert_equal(expected_output, output)
+      assert_equal(expected_errors, errors)
+    end
+
+    def timeout_error_class
+      Fluent::Plugin::ConcatFilter::TimeoutError
+    end
+
+    # Each timeout record comes back with a new identity, so a loop that
+    # visits every new stream never ends. The shutdown runs in a child
+    # process, so that such a regression fails the test instead of hanging.
+    test "timeout records that come back with a new identity end the flush" do
+      script = <<~'RUBY'
+        require "fluent/test"
+        require "fluent/plugin/filter_concat"
+        Test::Unit::AutoRunner.need_auto_run = false
+        Fluent::Test.setup
+        Fluent::Engine.configure(Fluent::Config.parse(<<~CONF, "(test)", ".", true))
+          <label @X>
+            <filter app.**>
+              @type record_transformer
+              enable_ruby true
+              <record>
+                cid ${record["cid"].to_i + 1}
+              </record>
+            </filter>
+            <filter app.**>
+              @type concat
+              key message
+              n_lines 2
+              stream_identity_key cid
+              flush_interval 0
+              timeout_label @X
+            </filter>
+            <match app.**>
+              @type null
+            </match>
+          </label>
+        CONF
+        agent = Fluent::Engine.root_agent
+        agent.start
+        label = agent.find_label("@X")
+        errors = []
+        label.event_router.define_singleton_method(:emit_error_event) {|_tag, _time, record, e| errors << [record["message"], e.class.name] }
+        label.event_router.emit("app.log", Fluent::Engine.now, { "cid" => "0", "message" => "a1" })
+        agent.shutdown
+        puts errors.inspect
+      RUBY
+      lib = File.expand_path("../../lib", __dir__)
+      reader, writer = IO.pipe
+      pid = Process.spawn(RbConfig.ruby, "-I", lib, "-e", script, out: writer, err: File::NULL)
+      writer.close
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+      status = nil
+      loop do
+        _, status = Process.wait2(pid, Process::WNOHANG)
+        break if status
+        if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          Process.kill(:KILL, pid)
+          Process.wait(pid)
+          flunk("the shutdown flush did not end in 30 seconds")
+        end
+        sleep 0.1
+      end
+      output = reader.read
+      reader.close
+      assert_true(status.success?, output)
+      assert_equal(%Q([["a1", "Fluent::Plugin::ConcatFilter::TimeoutError"]]\n), output)
     end
   end
 
@@ -1741,6 +2056,71 @@ class FilterConcatTest < Test::Unit::TestCase
       assert_equal(expected, filtered)
     end
 
+    data(
+      "truncate" => ["truncate", [{ "message" => "end" }]],
+      "drop" => ["drop", [{ "message" => "end" }]],
+      "new" => ["new", [{ "message" => "x" * 60 }, { "message" => "end" }]],
+    )
+    test "record bigger than buffer_limit_size on an empty buffer" do |(method, expected)|
+      config = <<-CONFIG
+        key message
+        partial_key partial_message
+        partial_value true
+        keep_partial_key false
+        buffer_limit_size 50
+        buffer_overflow_method #{method}
+      CONFIG
+      messages = [
+        { "message" => "x" * 60, "partial_message" => "true" },
+        { "message" => "end", "partial_message" => "false" },
+      ]
+      d = create_driver(config)
+      d.run(default_tag: "test") do
+        messages.each do |message|
+          d.feed(@time, message)
+        end
+      end
+      assert_equal([[], expected], [d.error_events, d.filtered_records])
+    end
+
+    data(
+      "truncate" => ["truncate", []],
+      "drop" => ["drop", []],
+      "new" => ["new", [{ "message" => "x" * 60 }]],
+    )
+    test "last record bigger than buffer_limit_size on an empty buffer" do |(method, expected)|
+      config = <<-CONFIG
+        key message
+        partial_key partial_message
+        partial_value true
+        keep_partial_key false
+        buffer_limit_size 50
+        buffer_overflow_method #{method}
+      CONFIG
+      d = create_driver(config)
+      d.run(default_tag: "test") do
+        d.feed(@time, { "message" => "x" * 60, "partial_message" => "false" })
+      end
+      assert_equal([[], expected], [d.error_events, d.filtered_records])
+    end
+
+    test "last record overflows a non-empty buffer with drop" do
+      config = <<-CONFIG
+        key message
+        partial_key partial_message
+        partial_value true
+        keep_partial_key false
+        buffer_limit_size 60
+        buffer_overflow_method drop
+      CONFIG
+      d = create_driver(config)
+      d.run(default_tag: "test") do
+        d.feed(@time, { "message" => "a" * 20, "partial_message" => "true" })
+        d.feed(@time, { "message" => "b" * 20, "partial_message" => "false" })
+      end
+      assert_equal([[], []], [d.error_events, d.filtered_records])
+    end
+
     test "non-string values" do
       config = <<-CONFIG
         key message
@@ -1761,6 +2141,51 @@ class FilterConcatTest < Test::Unit::TestCase
         { "container_id" => "1", "message" => "start\n message 1", "other" => 1 },
         { "container_id" => "1", "message" => " message 2", "other" => { "key" => "value" } },
         { "container_id" => "1", "message" => "end", "other" => true },
+      ]
+      assert_equal(expected, filtered)
+    end
+
+    test "new keeps the time of the overflowing record with use_first_timestamp" do
+      config = <<-CONFIG
+        key message
+        partial_key partial_message
+        partial_value true
+        keep_partial_key false
+        buffer_limit_size 80
+        buffer_overflow_method new
+        use_first_timestamp true
+      CONFIG
+      messages = [
+        [@time, { "message" => "a" * 20, "partial_message" => "true" }],
+        [@time + 3, { "message" => "b" * 20, "partial_message" => "true" }],
+        [@time + 5, { "message" => "end", "partial_message" => "false" }],
+      ]
+      filtered = filter_with_time(config, messages)
+      expected = [
+        [@time, { "message" => "a" * 20 }],
+        [@time + 3, { "message" => "#{"b" * 20}\nend" }],
+      ]
+      assert_equal(expected, filtered)
+    end
+
+    test "new keeps the time of an overflowing last part with use_first_timestamp" do
+      config = <<-CONFIG
+        key message
+        partial_key partial_message
+        partial_value true
+        keep_partial_key false
+        buffer_limit_size 80
+        buffer_overflow_method new
+        use_first_timestamp true
+      CONFIG
+      messages = [
+        [@time, { "message" => "a" * 20, "partial_message" => "true" }],
+        [@time + 3, { "message" => "b" * 20, "partial_message" => "false" }],
+      ]
+      filtered = filter_with_time(config, messages)
+      expected = [
+        [@time, { "message" => "a" * 20 }],
+        [@time + 3, { "message" => "b" * 20 }],
       ]
       assert_equal(expected, filtered)
     end
