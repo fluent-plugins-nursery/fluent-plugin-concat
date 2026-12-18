@@ -226,6 +226,8 @@ When a multiline log is incomplete and reaches the `flush_interval`, the plugin 
 
 To prevent data loss and handle timeout logs the same as normal logs, you **must** configure `timeout_label` and set up a corresponding `<label>` block to catch and route them properly.
 
+Do not point `timeout_label` to the label that contains this filter. The flushed event goes back into the same filter, fails with `deadlock; recursive locking`, and is sent to `@ERROR`.
+
 #### Example: Safely rescuing timeout logs
 
 ```aconf
