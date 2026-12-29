@@ -207,8 +207,10 @@ module Fluent::Plugin
           unless flushed_es.empty?
             flushed_es.each do |_time, new_record|
               time = _time if @use_first_timestamp
-              merged_record = remove_partial_fields(record.merge(new_record))
-              new_es.add(time, merged_record)
+              # In regexp mode the current line can belong to the next event.
+              # process_regexp merges it only when it closes this one.
+              new_record = record.merge(new_record) unless @mode == :regexp
+              new_es.add(time, remove_partial_fields(new_record))
             end
           end
         rescue => e
@@ -407,7 +409,7 @@ module Fluent::Plugin
         @buffer[stream_identity] << [tag, time, record]
         new_time, new_record = flush_buffer(stream_identity)
         time = new_time if @use_first_timestamp
-        new_es.add(time, new_record)
+        new_es.add(time, record.merge(new_record))
         return new_es
       else
         if @buffer[stream_identity].empty?

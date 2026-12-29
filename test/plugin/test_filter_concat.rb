@@ -430,6 +430,54 @@ class FilterConcatTest < Test::Unit::TestCase
   end
 
   sub_test_case "regexp" do
+    test "a new start does not add fields to the preceding event" do
+      config = <<-CONFIG
+        key message
+        multiline_start_regexp /^start/
+      CONFIG
+      messages = [
+        { "message" => "start error", "trace_id" => "abc" },
+        { "message" => "  at main.rb" },
+        { "message" => "start info", "user" => "bob" },
+        { "message" => "  done" },
+        { "message" => "start next", "trace_id" => "xyz" },
+      ]
+      expected = [
+        { "message" => "start error\n  at main.rb", "trace_id" => "abc" },
+        { "message" => "start info\n  done", "user" => "bob" },
+      ]
+      assert_equal(expected, filter(config, messages))
+    end
+
+    test "a standalone line keeps its fields to itself" do
+      config = <<-CONFIG
+        key message
+        multiline_start_regexp /^start/
+        continuous_line_regexp /^ /
+      CONFIG
+      messages = [
+        { "message" => "start", "trace_id" => "abc" },
+        { "message" => "  detail" },
+        { "message" => "standalone", "user" => "bob" },
+      ]
+      assert_equal([{ "message" => "start\n  detail", "trace_id" => "abc" },
+                    messages.last], filter(config, messages))
+    end
+
+    test "an explicit end still contributes fields, with the first line taking precedence" do
+      config = <<-CONFIG
+        key message
+        multiline_start_regexp /^start/
+        multiline_end_regexp /^end/
+      CONFIG
+      messages = [
+        { "message" => "start", "level" => "error" },
+        { "message" => "end", "level" => "info", "duration" => 42 },
+      ]
+      expected = [{ "message" => "start\nend", "level" => "error", "duration" => 42 }]
+      assert_equal(expected, filter(config, messages))
+    end
+
     test "filter" do
       config = <<-CONFIG
         key message
