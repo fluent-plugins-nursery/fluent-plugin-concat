@@ -416,7 +416,7 @@ module Fluent::Plugin
           if !@multiline_start_regexp
             @buffer[stream_identity] << [tag, time, record]
           else
-            new_es.add(time, record)
+            new_es.add(time, record.dup)
             return new_es
           end
         else
@@ -428,7 +428,7 @@ module Fluent::Plugin
             # Only the flushed multiline takes the timestamp of its first
             # line. The current line is not part of it and keeps its own.
             new_es.add(@use_first_timestamp ? new_time : time, new_record)
-            new_es.add(time, record)
+            new_es.add(time, record.dup)
           end
         end
       end

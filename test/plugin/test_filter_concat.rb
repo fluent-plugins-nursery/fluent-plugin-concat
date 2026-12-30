@@ -464,6 +464,23 @@ class FilterConcatTest < Test::Unit::TestCase
                     messages.last], filter(config, messages))
     end
 
+    test "a standalone line does not share its record with the input" do
+      config = <<-CONFIG
+        key message
+        multiline_start_regexp /^start/
+        continuous_line_regexp /^ /
+      CONFIG
+      messages = [
+        { "message" => "standalone 1" },
+        { "message" => "start" },
+        { "message" => "standalone 2" },
+      ]
+      filtered = filter(config, messages)
+      assert_equal(messages, filtered)
+      filtered.each {|record| record.delete("message") }
+      assert_equal(["standalone 1", "start", "standalone 2"], messages.map {|record| record["message"] })
+    end
+
     test "an explicit end still contributes fields, with the first line taking precedence" do
       config = <<-CONFIG
         key message
